@@ -1,0 +1,162 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} { allow read, write: if false; }
+    
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    
+    function isAdmin() {
+      // youroger1@gmail.com is hardcoded admin to bootstrap
+      return isSignedIn() && (
+        request.auth.token.email == "youroger1@gmail.com" ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+    
+    function isStaff() {
+      return isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'staff')
+      );
+    }
+
+    function isValidId(id) { 
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); 
+    }
+
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.keys().hasAll(['email', 'firstName', 'lastName', 'role', 'createdAt'])
+            && data.email is string && data.email.size() <= 100
+            && data.firstName is string && data.firstName.size() <= 100
+            && data.lastName is string && data.lastName.size() <= 100
+            && data.role in ['admin', 'staff', 'member']
+            && (!('birthdate' in data) || (data.birthdate is string && data.birthdate.size() <= 20))
+            && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30))
+            && (!('address' in data) || (data.address is string && data.address.size() <= 200))
+            && data.createdAt == request.time;
+      }
+      
+      function isValidUserUpdate(data) {
+        return data.email is string && data.email.size() <= 100
+            && data.firstName is string && data.firstName.size() <= 100
+            && data.lastName is string && data.lastName.size() <= 100
+            && data.role in ['admin', 'staff', 'member']
+            && (!('birthdate' in data) || (data.birthdate is string && data.birthdate.size() <= 20))
+            && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 30))
+            && (!('address' in data) || (data.address is string && data.address.size() <= 200))
+            && (!('updatedAt' in data) || data.updatedAt == request.time);
+      }
+
+      // Member can read their own profile. Staff/Admin can read all.
+      allow get: if isOwner(userId) || isStaff();
+      allow list: if isStaff() || (isSignedIn() && existing().email == request.auth.token.email);
+      
+      // Allow users to create their own profile. They can only be 'member' unless an admin creates them.
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUser(incoming()) 
+                   && (incoming().role == 'member' || isAdmin());
+      
+      allow update: if isValidId(userId) && isValidUserUpdate(incoming()) && (
+        isAdmin() ||
+        (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'birthdate', 'phoneNumber', 'address', 'updatedAt'])
+                         && incoming().role == existing().role
+                         && incoming().email == existing().email)
+      );
+    }
+
+    match /events/{eventId} {
+      function isValidEvent(data) {
+         return data.keys().hasAll(['title', 'date', 'type'])
+             && data.title is string && data.title.size() <= 150
+             && data.date is string && data.date.size() <= 30
+             && data.type in ['service', 'meeting', 'special']
+             && (!('description' in data) || (data.description is string && data.description.size() <= 1000));
+      }
+      allow read: if isSignedIn(); // All members can view events
+      allow create: if isStaff() && isValidId(eventId) && isValidEvent(incoming());
+      allow update: if isStaff() && isValidId(eventId) && isValidEvent(incoming());
+      allow delete: if isStaff();
+    }
+
+    match /attendance/{attendanceId} {
+      function isValidAttendance(data) {
+         return data.keys().hasAll(['eventId', 'date', 'totalCount', 'createdBy', 'createdAt'])
+             && data.eventId is string && data.eventId.size() <= 128
+             && data.date is string && data.date.size() <= 30
+             && data.totalCount is number && data.totalCount >= 0
+             && data.createdBy is string && data.createdBy.size() <= 128
+             && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+             && data.createdAt == request.time;
+      }
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidId(attendanceId) && isValidAttendance(incoming()) && incoming().createdBy == request.auth.uid;
+      allow update: if isStaff() && isValidId(attendanceId)
+             && incoming().eventId == existing().eventId
+             && incoming().createdBy == existing().createdBy
+             && incoming().date == existing().date
+             && incoming().totalCount is number && incoming().totalCount >= 0
+             && (!('notes' in incoming()) || (incoming().notes is string && incoming().notes.size() <= 1000))
+             && incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /transactions/{transactionId} {
+      function isValidTransaction(data) {
+         return data.keys().hasAll(['type', 'amount', 'date', 'description', 'createdBy', 'createdAt'])
+             && data.type in ['tithe', 'offering', 'donation', 'expense']
+             && data.amount is number
+             && data.date is string && data.date.size() <= 30
+             && data.description is string && data.description.size() <= 500
+             && data.createdBy is string && data.createdBy.size() <= 128
+             && (!('memberId' in data) || (data.memberId is string && data.memberId.size() <= 128))
+             && (!('category' in data) || (data.category is string && data.category.size() <= 100))
+             && data.createdAt == request.time;
+      }
+      // Staff see all. Members see their own donations/tithes.
+      allow read: if isStaff() || (isSignedIn() && existing().memberId == request.auth.uid);
+      
+      allow create: if isValidId(transactionId) && isValidTransaction(incoming()) 
+                   && (
+                       isStaff() || 
+                       (isOwner(incoming().createdBy) && incoming().type == 'donation' && incoming().memberId == request.auth.uid)
+                   );
+      allow update: if isAdmin() && isValidId(transactionId) && isValidTransaction(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin();
+    }
+
+    match /assets/{assetId} {
+      function isValidAsset(data) {
+         return data.keys().hasAll(['name', 'quantity', 'condition', 'lastUpdatedBy', 'createdAt'])
+             && data.name is string && data.name.size() <= 200
+             && data.quantity is number && data.quantity >= 0
+             && data.condition in ['new', 'good', 'fair', 'poor']
+             && data.lastUpdatedBy is string && data.lastUpdatedBy.size() <= 128
+             && (!('category' in data) || (data.category is string && data.category.size() <= 100))
+             && (!('value' in data) || data.value is number)
+             && (!('purchasedAt' in data) || (data.purchasedAt is string && data.purchasedAt.size() <= 30))
+             && data.createdAt == request.time;
+      }
+      function isValidAssetUpdate(data) {
+         return data.name is string && data.name.size() <= 200
+             && data.quantity is number && data.quantity >= 0
+             && data.condition in ['new', 'good', 'fair', 'poor']
+             && data.lastUpdatedBy is string && data.lastUpdatedBy.size() <= 128
+             && (!('category' in data) || (data.category is string && data.category.size() <= 100))
+             && (!('value' in data) || data.value is number)
+             && (!('purchasedAt' in data) || (data.purchasedAt is string && data.purchasedAt.size() <= 30))
+             && data.updatedAt == request.time;
+      }
+      
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidId(assetId) && isValidAsset(incoming()) && incoming().lastUpdatedBy == request.auth.uid;
+      allow update: if isStaff() && isValidId(assetId) && isValidAssetUpdate(incoming()) && incoming().lastUpdatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+  }
+}
